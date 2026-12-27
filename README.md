@@ -2,7 +2,7 @@
   <h1>🛡️ SentinelAI</h1>
   <p><strong>AI-Powered Security, Complexity, and Code Smell Analyzer for VS Code</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0">
+    <img src="https://img.shields.io/badge/version-0.1.1-blue.svg" alt="Version 0.1.1">
     <img src="https://img.shields.io/badge/VS%20Code-1.85%2B-blueviolet" alt="VS Code 1.85+">
     <img src="https://img.shields.io/badge/backend-Next.js-black" alt="Next.js">
   </p>
@@ -12,7 +12,7 @@
 
 **SentinelAI** is an advanced, AI-driven Visual Studio Code extension that performs comprehensive real-time code analysis. Acting as an intelligent pair programmer, it continuously analyzes your codebase to detect security vulnerabilities, high cyclomatic complexity, and structural code smells. 
 
-Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline as you type**, directly within your editor.
+Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline after saving or requesting analysis**, directly within your editor.
 
 ## ✨ Features
 
@@ -22,13 +22,19 @@ Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline as y
 - **🚀 Real-Time Inline Diagnostics**: Issues appear as standard VS Code squiggles directly on the problematic lines.
 - **🛠️ One-Click Fixes**: Provides actionable, AI-generated "Quick Fixes" (via Code Actions) to resolve issues instantly.
 - **🔍 Workspace Scanning**: Scan your entire project at once with the `SentinelAI: Scan Workspace` command.
-- **⚡ High Performance**: Implements debounced auto-analysis on save, and SHA-256 caching on both the client and backend to ensure blazing fast response times (~0ms cache hits).
+- **⚡ High Performance**: Implements debounced auto-analysis on save, and SHA-256 caching on both the client and backend to avoid repeated model requests for identical analysis inputs.
 
 ## 🏗️ Architecture
 
 SentinelAI consists of two main components:
 1. **VS Code Extension (`/extension`)**: A lightweight TypeScript client that interacts with the VS Code API (Diagnostics, Hover, Code Actions, Output Channels) and orchestrates code extraction.
 2. **Analysis Backend (`/api`)**: A Next.js microservice utilizing Langchain-inspired parallel execution of LLM agents (powered by Groq and OpenRouter). Features automatic model fallback: if Groq is rate-limited (429), the system transparently falls back to OpenRouter without interrupting analysis.
+
+### Source-code privacy
+
+The extension sends code to the configured analysis API when analysis runs. The shipped configuration points to a hosted backend and enables analysis on save by default. The backend uses external LLM providers (Groq and OpenRouter); even running the backend on localhost does not make analysis offline.
+
+Before opening confidential, proprietary or credential-bearing files, disable `sentinelai.triggerOnSave` and only use manual analysis on code you are permitted to share with the configured service and providers. Exclude sensitive directories from workspace scans and review any proposed code fixes before applying them.
 
 ### Supported Languages
 JavaScript, TypeScript, Python, Java, Go, Rust, C, C++, C#, PHP, and Ruby.
@@ -46,13 +52,15 @@ cd api
 npm install
 
 # Configure environment variables
-cp .env.example .env.local
-# Edit .env.local and add your GROQ_API_KEY and OPENROUTER_API_KEY
+# Create api/.env.local (not tracked); fill in your own API credentials.
+# GROQ_API_KEY=...
+# OPENROUTER_API_KEY=...
+# SENTINEL_API_SECRET=... (set a strong unique value for a shared backend)
 
 # Start the server
 npm run dev
 ```
-*The API will run on `http://localhost:3000`.*
+*The API will run on `http://localhost:3000`.* In the extension settings, set `sentinelai.apiUrl` to this address and supply `sentinelai.apiSecret` if a backend secret is configured.
 
 ### 2. Extension Installation
 You can install the extension directly in VS Code by dragging and dropping the compiled `.vsix` file into the Extensions panel, or by running:
@@ -66,7 +74,7 @@ npm install
 npm run package
 
 # Install the generated .vsix in VS Code
-code --install-extension sentinelai-0.1.0.vsix
+code --install-extension sentinelai-vscode-0.1.1.vsix
 ```
 
 ## ⚙️ Configuration
@@ -74,7 +82,8 @@ Access SentinelAI settings in VS Code (`File > Preferences > Settings` and searc
 
 | Setting | Default | Description |
 |---|---|---|
-| `sentinelai.apiUrl` | `http://localhost:3000` | URL of your deployed SentinelAI backend. |
+| `sentinelai.apiUrl` | Hosted HTTPS backend (see package.json) | Set explicitly to `http://localhost:3000` for a local server. |
+| `sentinelai.apiSecret` | Empty | Optional secret matching the backend configuration. |
 | `sentinelai.triggerOnSave` | `true` | Automatically run analysis when saving a file. |
 | `sentinelai.debounceMs` | `2000` | Delay (in ms) before triggering analysis to prevent spam. |
 | `sentinelai.maxWorkspaceFiles` | `50` | Max number of files to process when running a Workspace Scan. |
