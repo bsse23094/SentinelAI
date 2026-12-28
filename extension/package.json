@@ -93,17 +93,17 @@
         "sentinelai.apiUrl": {
           "type": "string",
           "default": "https://api-lemon-alpha-86.vercel.app",
-          "description": "URL of the SentinelAI analysis API."
+          "description": "Analysis API URL. Code, language, agents and the optional API secret are sent to this endpoint when approved. HTTPS required except loopback HTTP; localhost backends may forward code to external AI providers."
         },
         "sentinelai.apiSecret": {
           "type": "string",
           "default": "",
-          "description": "API secret for authenticating with the SentinelAI backend."
+          "description": "Optional authentication secret sent only to the approved analysis API. Do not store shared secrets in workspace settings committed to source control."
         },
         "sentinelai.triggerOnSave": {
           "type": "boolean",
-          "default": true,
-          "description": "Automatically analyze code on file save."
+          "default": false,
+          "description": "Opt in to automatic analysis of supported saved files. Before the first transfer in an extension-host session, SentinelAI asks for consent to the actual configured endpoint; disabled by default."
         },
         "sentinelai.debounceMs": {
           "type": "number",
@@ -205,12 +205,20 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "package": "npx vsce package",
-    "pretest": "npm run compile"
+    "pretest": "npm run compile",
+    "test": "node --test tests/*.test.cjs",
+    "vscode:prepublish": "npm run compile"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^3.9.1",
     "typescript": "^5.3.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Analysis can transmit source code and requires a trusted workspace and consent."
+    }
   }
 }

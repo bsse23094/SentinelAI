@@ -17,8 +17,9 @@ import { SentinelCodeActionProvider } from "./providers/codeActionProvider";
 import { SentinelSidebarProvider } from "./sidebar/webviewPanel";
 import { SentinelDashboardPanel } from "./dashboard/DashboardPanel";
 import { initSaveHandler, runAnalysis, getOutputChannel } from "./triggers/saveHandler";
-import { extractFile, extractSelection } from "./extraction/codeExtractor";
+import { extractSelection } from "./extraction/codeExtractor";
 import { resultCache } from "./cache/resultCache";
+import { assertAnalysisGrant, authorizeAnalysis, describeAnalysisSettings } from "./privacy/analysisConsent";
 
 // Supported language selectors
 const SUPPORTED_LANGUAGES = [
@@ -81,12 +82,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const out = getOutputChannel();
   out.appendLine("");
   out.appendLine("✅ SentinelAI activated successfully");
-  out.appendLine(`   API URL : ${vscode.workspace.getConfiguration("sentinelai").get("apiUrl", "http://localhost:3000")}`);
+  out.appendLine(describeAnalysisSettings());
   out.appendLine(`   Agents  : ${vscode.workspace.getConfiguration("sentinelai").get("agents", ["security", "complexity", "smell"])}`);
   out.appendLine(`   Debounce: ${vscode.workspace.getConfiguration("sentinelai").get("debounceMs", 2000)}ms`);
   out.appendLine("");
-  out.appendLine("👉 Save any .js/.ts/.py file to trigger analysis.");
-  out.appendLine("   Files in globalStorage/AppData are automatically ignored.");
+  out.appendLine("Automatic source transmission is disabled by default. Manual analysis asks before sending code.");
+  out.appendLine("   Known VS Code internal storage paths are skipped on save.");
   out.show(true); // true = don't steal focus
 
   // ── Register Commands ──
@@ -100,11 +101,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
-      const config = vscode.workspace.getConfiguration("sentinelai");
-      const maxLines = config.get<number>("maxLines", 200);
-      const extracted = extractFile(editor.document, maxLines);
-
-      await runAnalysis(editor.document, extracted.code, extracted.startLine);
+      await runAnalysis(editor.document);
       sidebarProvider.updateContent();
     })
   );
@@ -167,6 +164,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
       const config = vscode.workspace.getConfiguration("sentinelai");
       const maxFiles = config.get<number>("maxWorkspaceFiles", 50);
+      if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) {
+        vscode.window.showWarningMessage("SentinelAI: maxWorkspaceFiles must be a positive integer.");
+        return;
+      }
       const excludePatterns = config.get<string[]>("excludePatterns", [
         "**/node_modules/**", "**/dist/**", "**/out/**", "**/build/**",
         "**/.git/**", "**/coverage/**", "**/__pycache__/**",
@@ -207,6 +208,11 @@ export function activate(context: vscode.ExtensionContext): void {
         out.appendLine(`   ⚠ ${userFiles.length - maxFiles} files skipped — raise "sentinelai.maxWorkspaceFiles" to scan more`);
       }
 
+      const grant = await authorizeAnalysis("workspace", filesToScan.map(uri => uri.toString()));
+      if (!grant) {
+        out.appendLine("[Privacy] Workspace scan not authorized; no request sent.");
+        return;
+      }
       let scanned = 0;
       let failed = 0;
 
@@ -233,9 +239,14 @@ export function activate(context: vscode.ExtensionContext): void {
 
             try {
               // Open document using VS Code's model — never reads disk directly
+              try { assertAnalysisGrant(grant, fileUri.toString()); }
+              catch {
+                out.appendLine("[Privacy] Scan stopped because consent expired.");
+                break;
+              }
               const document = await vscode.workspace.openTextDocument(fileUri);
-              await runAnalysis(document);
-              scanned++;
+              if (await runAnalysis(document, undefined, 0, grant)) scanned++;
+              else failed++;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               out.appendLine(`   ⚠ Failed: ${fileName} — ${msg}`);
@@ -249,11 +260,11 @@ export function activate(context: vscode.ExtensionContext): void {
       );
 
       // Summary
-      out.appendLine(`\n[Scan] ✅ Complete — ${scanned} files analyzed, ${failed} failed`);
+      out.appendLine(`\n[Scan] Ended — ${scanned} files analyzed, ${failed} failed/skipped, ${filesToScan.length - scanned - failed} not processed`);
       out.appendLine(`[Scan] Total issues: check the Problems panel (Ctrl+Shift+M)`);
       sidebarProvider.updateContent();
 
-      const msg = `SentinelAI scan complete: ${scanned} files analyzed.`;
+      const msg = `SentinelAI scan ended: ${scanned} files analyzed, ${failed} failed/skipped.`;
       vscode.window.showInformationMessage(msg, "Open Problems", "Open Output").then(choice => {
         if (choice === "Open Problems") {
           vscode.commands.executeCommand("workbench.action.problems.focus");

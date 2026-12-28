@@ -67,8 +67,8 @@ export class SentinelSidebarProvider implements vscode.WebviewViewProvider {
     const issueListHtml = issues.length === 0
       ? `<div class="empty-state">
            <div class="empty-icon">✓</div>
-           <p>No issues found</p>
-           <p class="subtext">Save a file to trigger analysis</p>
+           <p>No issues currently shown</p>
+           <p class="subtext">Run Analyze File or enable save analysis and approve the endpoint.</p>
          </div>`
       : issues
           .map(

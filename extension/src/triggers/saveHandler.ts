@@ -11,7 +11,7 @@ import { analyzeCode } from "../api/client";
 import { resultCache } from "../cache/resultCache";
 import { updateDiagnostics } from "../providers/diagnosticProvider";
 import { setLatestIssues } from "../providers/hoverProvider";
-import { AgentType } from "../types";
+import { AnalysisGrant, assertAnalysisGrant, authorizeAnalysis, describeAnalysisSettings, revokeAnalysisConsent, saveEnabled } from "../privacy/analysisConsent";
 
 
 // Track debounce timers per document URI
@@ -36,7 +36,7 @@ export function initSaveHandler(context: vscode.ExtensionContext): void {
   context.subscriptions.push(outputChannel);
 
   outputChannel.appendLine("=== SentinelAI Output Channel initialized ===");
-  outputChannel.appendLine(`API URL: ${vscode.workspace.getConfiguration("sentinelai").get("apiUrl", "http://localhost:3000")}`);
+  outputChannel.appendLine(describeAnalysisSettings());
 
   // Status bar item
   statusBarItem = vscode.window.createStatusBarItem(
@@ -52,7 +52,7 @@ export function initSaveHandler(context: vscode.ExtensionContext): void {
   // Watch for saves
   const disposable = vscode.workspace.onDidSaveTextDocument((document) => {
     const config = vscode.workspace.getConfiguration("sentinelai");
-    const triggerOnSave = config.get<boolean>("triggerOnSave", true);
+    const triggerOnSave = saveEnabled();
 
     if (!triggerOnSave) {
       outputChannel.appendLine("[Save] triggerOnSave is disabled — skipping.");
@@ -108,29 +108,65 @@ export function initSaveHandler(context: vscode.ExtensionContext): void {
     }
 
 
-    const timer = setTimeout(() => {
+    const savedVersion = document.version;
+    const timer = setTimeout(async () => {
       debounceTimers.delete(uri);
-      runAnalysis(document).catch((err) => {
-        outputChannel.appendLine(`[Error] Unhandled: ${err}`);
-      });
+      // Do not send unsaved edits or queued work after opt-out.
+      if (!saveEnabled() || document.isClosed || document.isDirty || document.version !== savedVersion) {
+        outputChannel.appendLine("[Save] Cancelled before consent; no request sent.");
+        return;
+      }
+      const grant = await authorizeAnalysis("save", [uri]);
+      if (!grant || !saveEnabled() || document.isClosed || document.isDirty || document.version !== savedVersion) {
+        outputChannel.appendLine("[Save] No valid consent for this saved version; no request sent.");
+        statusBarItem.text = "$(shield) SentinelAI";
+        return;
+      }
+      try { await runAnalysis(document, undefined, 0, grant); }
+      catch { outputChannel.appendLine("[Save] Analysis failed before completion."); }
     }, debounceMs);
 
     debounceTimers.set(uri, timer);
   });
 
   context.subscriptions.push(disposable);
-  outputChannel.appendLine("[Init] Save handler registered. Save any supported file to trigger analysis.");
+  const cancelQueued = () => {
+    for (const timer of debounceTimers.values()) clearTimeout(timer);
+    debounceTimers.clear();
+  };
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+    if (!["apiUrl", "apiSecret", "triggerOnSave", "maxLines", "agents", "debounceMs", "excludePatterns", "maxWorkspaceFiles"]
+      .some(key => event.affectsConfiguration(`sentinelai.${key}`))) return;
+    cancelQueued();
+    revokeAnalysisConsent();
+    resultCache.clear();
+    outputChannel.appendLine("[Privacy] Settings changed: pending save work and session consent revoked.");
+    outputChannel.appendLine(describeAnalysisSettings());
+    statusBarItem.text = "$(shield) SentinelAI";
+  }));
+  context.subscriptions.push({ dispose() { cancelQueued(); revokeAnalysisConsent(); } });
+  outputChannel.appendLine("[Init] Save analysis is off unless explicitly enabled and session consent is granted.");
 }
 
 export async function runAnalysis(
   document: vscode.TextDocument,
   selectionCode?: string,
-  startLineOffset: number = 0
-): Promise<void> {
-  const config = vscode.workspace.getConfiguration("sentinelai");
-  const maxLines = config.get<number>("maxLines", 200);
-  const agents = config.get<string[]>("agents", ["security", "complexity", "smell"]) as AgentType[];
-  const apiUrl = config.get<string>("apiUrl", "http://localhost:3000");
+  startLineOffset: number = 0,
+  authorization?: AnalysisGrant
+): Promise<boolean> {
+  const uri = document.uri.toString();
+  const grant = authorization ?? await authorizeAnalysis(selectionCode === undefined ? "file" : "selection", [uri]);
+  if (!grant) {
+    outputChannel.appendLine("[Privacy] Analysis not authorized; no request sent.");
+    return false;
+  }
+  try { assertAnalysisGrant(grant, uri); }
+  catch {
+    outputChannel.appendLine("[Privacy] Analysis consent expired; no request sent.");
+    return false;
+  }
+  const { maxLines, endpoint } = grant.settings;
+  const agents = [...grant.settings.agents];
 
   const fileName = document.fileName.split(/[\\/]/).pop() || document.fileName;
 
@@ -138,7 +174,7 @@ export async function runAnalysis(
   let code: string;
   let language: string;
 
-  if (selectionCode) {
+  if (selectionCode !== undefined) {
     code = selectionCode;
     language = document.languageId;
     outputChannel.appendLine(`[Analysis] Running on SELECTION from ${fileName}`);
@@ -152,43 +188,40 @@ export async function runAnalysis(
 
   if (!code.trim()) {
     outputChannel.appendLine(`[Analysis] Skipping — file is empty`);
-    return;
+    return false;
   }
 
   // Check client-side cache
-  const cached = resultCache.get(code, language, agents);
+  const cached = resultCache.get(code, language, agents, endpoint);
   if (cached) {
     outputChannel.appendLine(`[Cache] HIT — ${cached.length} issues (skipping API call)`);
     updateDiagnostics(document, cached, startLineOffset);
-    setLatestIssues(document.uri, cached);
+    setLatestIssues(document.uri, cached.map(issue => ({ ...issue, line: issue.line + startLineOffset, endLine: issue.endLine + startLineOffset })));
     setStatusBarResult(cached.length, "cache", 0);
-    return;
+    return true;
   }
 
   // Show analyzing status
-  outputChannel.appendLine(`[API] POST ${apiUrl}/api/analyze — agents: [${agents.join(", ")}]`);
+  outputChannel.appendLine(`[Privacy] POST ${endpoint} — ${code.split("\n").length} source line(s), ${Buffer.byteLength(code)} source bytes, language=${language}, agents=[${agents.join(", ")}], auth header=${grant.settings.secret ? "configured" : "none"}`);
   statusBarItem.text = "$(loading~spin) SentinelAI: analyzing...";
   statusBarItem.tooltip = "Running AI analysis...";
 
   const startTime = Date.now();
 
   try {
-    const response = await analyzeCode({ code, language, analysisType: agents });
+    const response = await analyzeCode({ code, language, analysisType: agents }, grant, uri);
+    // Already sent requests cannot be recalled, but revoked results must not
+    // repopulate a cache cleared after the endpoint/settings changed.
+    assertAnalysisGrant(grant, uri);
 
     const elapsed = Date.now() - startTime;
     outputChannel.appendLine(`[API] Response received in ${elapsed}ms — model: ${response.model}`);
     outputChannel.appendLine(`[API] Issues found: ${response.issues.length}`);
 
-    response.issues.forEach((issue, i) => {
-      outputChannel.appendLine(
-        `  [${i + 1}] [${issue.severity.toUpperCase()}] [${issue.agent}] Line ${issue.line + 1}: ${issue.message} (${issue.rule})`
-      );
-    });
-
     // Cache + update UI
-    resultCache.set(code, language, agents, response.issues);
+    resultCache.set(code, language, agents, endpoint, response.issues);
     updateDiagnostics(document, response.issues, startLineOffset);
-    setLatestIssues(document.uri, response.issues);
+    setLatestIssues(document.uri, response.issues.map(issue => ({ ...issue, line: issue.line + startLineOffset, endLine: issue.endLine + startLineOffset })));
     setStatusBarResult(response.issues.length, response.model, response.latency);
 
     // Show a notification the FIRST time so user knows it's working
@@ -203,6 +236,7 @@ export async function runAnalysis(
         }
       });
     }
+    return true;
 
   } catch (error: unknown) {
     const elapsed = Date.now() - startTime;
@@ -224,6 +258,7 @@ export async function runAnalysis(
       statusBarItem.text = "$(shield) SentinelAI";
       statusBarItem.tooltip = "SentinelAI — Click to open summary";
     }, 8000);
+    return false;
   }
 }
 

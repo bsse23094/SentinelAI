@@ -21,16 +21,16 @@ class ResultCache {
   /**
    * Generate a hash from the code content and analysis parameters.
    */
-  private computeHash(code: string, language: string, agents: string[]): string {
-    const payload = `${code}|${language}|${agents.sort().join(",")}`;
+  private computeHash(code: string, language: string, agents: readonly string[], endpoint: string): string {
+    const payload = JSON.stringify([endpoint, code, language, [...agents].sort()]);
     return crypto.createHash("sha256").update(payload).digest("hex");
   }
 
   /**
    * Try to get cached results. Returns null on cache miss.
    */
-  get(code: string, language: string, agents: string[]): Issue[] | null {
-    const hash = this.computeHash(code, language, agents);
+  get(code: string, language: string, agents: readonly string[], endpoint: string): Issue[] | null {
+    const hash = this.computeHash(code, language, agents, endpoint);
     const entry = this.cache.get(hash);
 
     if (!entry) {
@@ -48,8 +48,8 @@ class ResultCache {
   /**
    * Store analysis results in cache.
    */
-  set(code: string, language: string, agents: string[], issues: Issue[]): void {
-    const hash = this.computeHash(code, language, agents);
+  set(code: string, language: string, agents: readonly string[], endpoint: string, issues: Issue[]): void {
+    const hash = this.computeHash(code, language, agents, endpoint);
     this.cache.set(hash, { issues, timestamp: Date.now() });
 
     // Evict old entries if cache grows too large

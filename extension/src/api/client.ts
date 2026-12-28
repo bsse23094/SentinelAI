@@ -1,96 +1,59 @@
-/**
- * API Client
- * Uses Node's built-in http/https modules (NOT fetch) for VS Code extension compatibility.
- * fetch is unreliable in the extension host process; http.request always works.
- */
-
+/** Node HTTP(S) transport; every source transfer requires a valid scoped grant. */
 import * as http from "http";
 import * as https from "https";
-import * as vscode from "vscode";
 import { AnalyzeRequest, AnalyzeResponse } from "../types";
+import { AnalysisGrant, assertAnalysisGrant, consumeAnalysisGrant } from "../privacy/analysisConsent";
 
-
-export function analyzeCode(request: AnalyzeRequest): Promise<AnalyzeResponse> {
+export function analyzeCode(request: AnalyzeRequest, grant: AnalysisGrant, uri: string): Promise<AnalyzeResponse> {
   return new Promise((resolve, reject) => {
-    const config = vscode.workspace.getConfiguration("sentinelai");
-    const apiUrl = config.get<string>("apiUrl", "http://localhost:3000");
-    const apiSecret = config.get<string>("apiSecret", "");
-
-    
-    let url: URL;
-    try {
-      url = new URL("/api/analyze", apiUrl);
-    } catch {
-      reject(new Error(`SentinelAI: Invalid API URL: "${apiUrl}"`));
+    // Recheck immediately before opening a socket; use the reviewed snapshot
+    // rather than re-resolving a possibly changed endpoint after consent.
+    try { assertAnalysisGrant(grant, uri); }
+    catch (error) { reject(error); return; }
+    if (request.analysisType.join(",") !== grant.settings.agents.join(",") ||
+        (grant.mode !== "selection" && request.code.split("\n").length > grant.settings.maxLines)) {
+      reject(new Error("SentinelAI: Request exceeds the approved analysis scope; no request sent."));
       return;
     }
 
+    try { consumeAnalysisGrant(grant, uri); }
+    catch (error) { reject(error); return; }
+    const url = new URL(grant.settings.endpoint);
     const body = JSON.stringify(request);
-    const isHttps = url.protocol === "https:";
-    const defaultPort = isHttps ? 443 : 80;
-    const port = url.port ? parseInt(url.port, 10) : defaultPort;
-
     const headers: Record<string, string | number> = {
       "Content-Type": "application/json",
       "Content-Length": Buffer.byteLength(body),
     };
-    if (apiSecret) {
-      headers["X-Sentinel-Secret"] = apiSecret;
-    }
-
-    
-    
-
-    const options: http.RequestOptions = {
-      hostname: url.hostname,
-      port,
-      path: url.pathname + url.search,
+    if (grant.settings.secret) headers["X-Sentinel-Secret"] = grant.settings.secret;
+    const transport = url.protocol === "https:" ? https : http;
+    const req = transport.request({
+      hostname: url.hostname.replace(/^\[|\]$/g, ""),
+      port: url.port || (url.protocol === "https:" ? 443 : 80),
+      path: url.pathname,
       method: "POST",
       headers,
-    };
-
-    const transport = isHttps ? https : http;
-
-    const req = transport.request(options, (res) => {
+    }, res => {
       let data = "";
       res.setEncoding("utf8");
-      res.on("data", (chunk: string) => {
-        data += chunk;
-      });
+      res.on("data", (chunk: string) => { data += chunk; });
       res.on("end", () => {
-        if (res.statusCode && res.statusCode >= 400) {
-          reject(
-            new Error(
-              `SentinelAI API error (${res.statusCode}): ${data.substring(0, 200)}`
-            )
-          );
+        // Do not follow redirects: the user approved precisely one endpoint.
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          reject(new Error(`SentinelAI API error (${res.statusCode ?? "unknown status"}) at ${url.href}`));
           return;
         }
         try {
           const parsed = JSON.parse(data) as AnalyzeResponse;
+          if (!parsed || !Array.isArray(parsed.issues)) throw new Error();
           resolve(parsed);
         } catch {
-          reject(
-            new Error(`SentinelAI: Failed to parse API response: ${data.substring(0, 200)}`)
-          );
+          // Error bodies may echo submitted code or authentication material.
+          reject(new Error(`SentinelAI: Invalid API response from ${url.href}`));
         }
       });
+      res.on("error", () => reject(new Error(`SentinelAI: Response interrupted at ${url.href}`)));
     });
-
-    req.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") {
-        reject(
-          new Error(
-            `SentinelAI: Cannot connect to API at ${apiUrl}. ` +
-            `Make sure the backend is running: cd api && npm run dev`
-          )
-        );
-      } else {
-        reject(new Error(`SentinelAI: Network error — ${error.message}`));
-      }
-    });
-
-    req.write(body);
-    req.end();
+    req.on("error", () => reject(new Error(`SentinelAI: Network error at ${url.href}`)));
+    req.end(body);
   });
 }

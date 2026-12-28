@@ -3,7 +3,9 @@ import { analyzeCode } from "../api/client";
 import { updateDiagnostics } from "../providers/diagnosticProvider";
 import { setLatestIssues } from "../providers/hoverProvider";
 import { resultCache } from "../cache/resultCache";
-import type { AgentType } from "../types";
+import { authorizeAnalysis, assertAnalysisGrant } from "../privacy/analysisConsent";
+import { extractFile } from "../extraction/codeExtractor";
+import { getOutputChannel } from "../triggers/saveHandler";
 
 const RULE_MAP: Record<string, { emoji: string; title: string; what: string; fix: string }> = {
   "sql-injection": { emoji: "💀", title: "Database Takeover Risk", what: "User input is injected directly into a SQL query. An attacker can type magic characters to read, delete, or corrupt your entire database.", fix: "Use parameterized queries or an ORM like Prisma. Never concatenate user input into SQL strings." },
@@ -76,6 +78,11 @@ export class SentinelDashboardPanel {
     this._isScanning = true;
     const config = vscode.workspace.getConfiguration("sentinelai");
     const maxFiles = config.get<number>("maxWorkspaceFiles", 50);
+    if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) {
+      this._post({ type: "error", message: "maxWorkspaceFiles must be a positive integer." });
+      this._isScanning = false;
+      return;
+    }
     const excludePatterns = config.get<string[]>("excludePatterns", [
       "**/node_modules/**", "**/dist/**", "**/out/**", "**/build/**",
       "**/.git/**", "**/coverage/**", "**/__pycache__/**",
@@ -102,9 +109,17 @@ export class SentinelDashboardPanel {
       return;
     }
 
+    const grant = await authorizeAnalysis("workspace", userFiles.map(uri => uri.toString()));
+    if (!grant) {
+      this._post({ type: "error", message: "Workspace scan not authorized; no request sent." });
+      this._isScanning = false;
+      return;
+    }
     this._post({ type: "scanStart", total: userFiles.length });
 
-    const agents = config.get<AgentType[]>("agents", ["security", "complexity", "smell"]);
+    const agents = [...grant.settings.agents];
+    let scanned = 0;
+    let skipped = 0;
     const startTime = Date.now();
 
     for (let i = 0; i < userFiles.length; i++) {
@@ -112,17 +127,28 @@ export class SentinelDashboardPanel {
       const fileName = fileUri.fsPath.split(/[\\/]/).pop() ?? fileUri.fsPath;
       this._post({ type: "progress", current: i + 1, total: userFiles.length, fileName });
 
+      try { assertAnalysisGrant(grant, fileUri.toString()); }
+      catch {
+        this._post({ type: "error", message: "Scan stopped because consent expired; no further requests sent." });
+        this._isScanning = false;
+        return;
+      }
       try {
         const doc = await vscode.workspace.openTextDocument(fileUri);
-        const code = doc.getText();
-        if (!code.trim()) continue;
+        const { code, language, startLine } = extractFile(doc, grant.settings.maxLines);
+        if (!code.trim()) { skipped++; continue; }
 
-        const cached = resultCache.get(code, doc.languageId, agents);
-        const issues = cached ?? (await analyzeCode({ code, language: doc.languageId, analysisType: agents })).issues;
-        if (!cached) resultCache.set(code, doc.languageId, agents, issues);
+        assertAnalysisGrant(grant, fileUri.toString());
+        const cached = resultCache.get(code, language, agents, grant.settings.endpoint);
+        if (cached) getOutputChannel().appendLine("[Dashboard] Cached result; no request sent.");
+        else getOutputChannel().appendLine(`[Privacy] POST ${grant.settings.endpoint} — ${code.split("\n").length} source line(s), ${Buffer.byteLength(code)} source bytes, language=${language}, agents=[${agents.join(", ")}], auth header=${grant.settings.secret ? "configured" : "none"}`);
+        const issues = cached ?? (await analyzeCode({ code, language, analysisType: agents }, grant, fileUri.toString())).issues;
+        assertAnalysisGrant(grant, fileUri.toString());
+        if (!cached) resultCache.set(code, language, agents, grant.settings.endpoint, issues);
 
-        updateDiagnostics(doc, issues, 0);
-        setLatestIssues(fileUri, issues);
+        updateDiagnostics(doc, issues, startLine);
+        setLatestIssues(fileUri, issues.map(issue => ({ ...issue, line: issue.line + startLine, endLine: issue.endLine + startLine })));
+        scanned++;
 
         const enriched = issues.map((issue, idx) => {
           const info = getFriendly(issue.rule, issue.agent);
@@ -130,7 +156,7 @@ export class SentinelDashboardPanel {
             id: `${i}_${idx}`,
             filePath: fileUri.fsPath,
             fileName,
-            line: issue.line + 1,
+            line: issue.line + startLine + 1,
             severity: issue.severity,
             agent: issue.agent,
             rule: issue.rule,
@@ -145,13 +171,13 @@ export class SentinelDashboardPanel {
         if (enriched.length > 0) {
           this._post({ type: "fileResult", fileName, filePath: fileUri.fsPath, issues: enriched });
         }
-      } catch { /* skip unreadable files */ }
+      } catch { skipped++; }
 
       await new Promise<void>(r => setTimeout(r, 150));
     }
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(1);
-    this._post({ type: "scanComplete", filesScanned: userFiles.length, duration });
+    this._post({ type: "scanComplete", filesScanned: scanned, skipped, duration });
     this._isScanning = false;
   }
 
@@ -491,11 +517,13 @@ window.addEventListener('message',e=>{
     btn.disabled=false;
     document.getElementById('btnIcon').textContent='🔄';
     document.getElementById('btnText').textContent='SCAN AGAIN';
-    if(!allIssues.length){
+    if(msg.filesScanned===0){
+      document.getElementById('issuesList').textContent='No files were successfully analyzed.';
+    }else if(!allIssues.length){
       document.getElementById('issuesList').innerHTML=\`
         <div class="success-banner">
-          <h3>🎉 Your codebase is clean!</h3>
-          <p>Scanned \${msg.filesScanned} files in \${msg.duration}s — no issues found.</p>
+          <h3>Analysis results</h3>
+          <p>Analyzed excerpts from \${msg.filesScanned} files in \${msg.duration}s; \${msg.skipped} skipped/failed. No issues reported in successful excerpts.</p>
         </div>\`;
     }
   }

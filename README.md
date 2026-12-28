@@ -10,9 +10,9 @@
 
 ---
 
-**SentinelAI** is an advanced, AI-driven Visual Studio Code extension that performs comprehensive real-time code analysis. Acting as an intelligent pair programmer, it continuously analyzes your codebase to detect security vulnerabilities, high cyclomatic complexity, and structural code smells. 
+**SentinelAI** is an advanced, AI-driven Visual Studio Code extension that performs comprehensive real-time code analysis. Acting as an intelligent pair programmer, it analyzes code you choose to share to detect security vulnerabilities, high cyclomatic complexity, and structural code smells.
 
-Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline after saving or requesting analysis**, directly within your editor.
+Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline after requesting analysis or opting into analysis on save**, directly within your editor.
 
 ## ✨ Features
 
@@ -21,8 +21,8 @@ Instead of waiting for a CI/CD pipeline, SentinelAI catches issues **inline afte
 - **👃 Code Smell Agent**: Highlights anti-patterns, magic numbers, duplicate code, and excessively long parameter lists.
 - **🚀 Real-Time Inline Diagnostics**: Issues appear as standard VS Code squiggles directly on the problematic lines.
 - **🛠️ One-Click Fixes**: Provides actionable, AI-generated "Quick Fixes" (via Code Actions) to resolve issues instantly.
-- **🔍 Workspace Scanning**: Scan your entire project at once with the `SentinelAI: Scan Workspace` command.
-- **⚡ High Performance**: Implements debounced auto-analysis on save, and SHA-256 caching on both the client and backend to avoid repeated model requests for identical analysis inputs.
+- **🔍 Workspace Scanning**: Scan supported project files up to the configured cap with the `SentinelAI: Scan Workspace` command.
+- **⚡ High Performance**: Implements opt-in, debounced auto-analysis on save, and SHA-256 caching on both the client and backend to avoid repeated model requests for identical analysis inputs.
 
 ## 🏗️ Architecture
 
@@ -32,9 +32,37 @@ SentinelAI consists of two main components:
 
 ### Source-code privacy
 
-The extension sends code to the configured analysis API when analysis runs. The shipped configuration points to a hosted backend and enables analysis on save by default. The backend uses external LLM providers (Groq and OpenRouter); even running the backend on localhost does not make analysis offline.
+**New installs do not transmit source on save.** The configured API is still
+the existing hosted HTTPS backend by default. Every manual file, selection or
+workspace scan asks for consent before source can be sent, showing the actual
+`/api/analyze` destination, scope and payload. A refused scan sends nothing.
+Both the command-palette and dashboard workspace scans honor this protection.
 
-Before opening confidential, proprietary or credential-bearing files, disable `sentinelai.triggerOnSave` and only use manual analysis on code you are permitted to share with the configured service and providers. Exclude sensitive directories from workspace scans and review any proposed code fixes before applying them.
+To use automatic analysis, explicitly set `sentinelai.triggerOnSave` to true
+and approve the endpoint on the first eligible saved file. Existing explicitly
+configured values are preserved, but even an existing true setting requires
+session consent. Declining suppresses further automatic requests until a
+relevant setting changes or the extension host restarts. Turning off save
+analysis cancels queued work; changes to endpoint, authentication or analysis
+settings revoke session consent. A request that was already sent cannot be
+recalled. Analysis is disabled in untrusted workspaces.
+
+Requests contain the code excerpt (up to `maxLines` for file/save/workspace
+analysis, or the selected text for selection analysis), language and agent list,
+and an authentication header if configured. The Output channel shows the
+destination, payload size and whether an authentication header is configured,
+without printing its value or the submitted source. Identical cached results
+avoid a transfer. HTTPS is required for remote analysis; loopback HTTP is
+allowed for local development. URLs containing embedded credentials are blocked;
+HTTP redirects are not followed.
+
+The backend uses external LLM providers (Groq and OpenRouter); even running it
+on localhost does not make analysis offline. Only approve code you are permitted
+to share, never approve confidential/proprietary or credential-bearing code
+without appropriate authorization, and exclude sensitive directories from
+workspace scans. Automatic consent covers eligible supported saved files in
+the trusted window, not just the file that triggered the first prompt. Review
+proposed code fixes before applying them.
 
 ### Supported Languages
 JavaScript, TypeScript, Python, Java, Go, Rust, C, C++, C#, PHP, and Ruby.
@@ -69,8 +97,8 @@ You can install the extension directly in VS Code by dragging and dropping the c
 # Navigate to the extension directory
 cd extension
 
-# Install dependencies and package the extension
-npm install
+# Install locked dependencies and package the extension
+npm ci
 npm run package
 
 # Install the generated .vsix in VS Code
@@ -84,19 +112,27 @@ Access SentinelAI settings in VS Code (`File > Preferences > Settings` and searc
 |---|---|---|
 | `sentinelai.apiUrl` | Hosted HTTPS backend (see package.json) | Set explicitly to `http://localhost:3000` for a local server. |
 | `sentinelai.apiSecret` | Empty | Optional secret matching the backend configuration. |
-| `sentinelai.triggerOnSave` | `true` | Automatically run analysis when saving a file. |
+| `sentinelai.triggerOnSave` | `false` | Opt in to save analysis; session approval is also required. |
 | `sentinelai.debounceMs` | `2000` | Delay (in ms) before triggering analysis to prevent spam. |
+| `sentinelai.maxLines` | `200` | Maximum source lines per file, saved file or workspace scan excerpt. |
 | `sentinelai.maxWorkspaceFiles` | `50` | Max number of files to process when running a Workspace Scan. |
 | `sentinelai.agents` | `["security", "complexity", "smell"]` | Which agents to execute during analysis. |
 
 ## 🕹️ Commands
 
 Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`):
-- **`SentinelAI: Scan Workspace`**: Scans the entire open workspace with a progress bar.
-- **`SentinelAI: Analyze File`**: Forces an immediate scan of the currently open file.
-- **`SentinelAI: Analyze Selection`**: Scans only the highlighted text.
+- **`SentinelAI: Scan Workspace`**: Requests consent for a bounded workspace scan with a progress bar.
+- **`SentinelAI: Analyze File`**: Requests analysis of the current file excerpt after consent.
+- **`SentinelAI: Analyze Selection`**: Requests analysis of only the highlighted text after consent.
 - **`SentinelAI: Clear Diagnostics`**: Clears all current SentinelAI squiggles and cache.
 - **`SentinelAI: Open Summary`**: Opens the SentinelAI sidebar dashboard.
+
+### Regression tests
+
+From `extension/` run `npm ci` then `npm test`. The test harness exercises the
+compiled extension entry point under a mocked VS Code API and uses only a
+synthetic loopback HTTP server. It blocks external sockets; no AI provider,
+real workspace source, or credentials are needed.
 
 ## 📝 Ignoring Rules
 To suppress a specific warning for a line of code, add a comment:
